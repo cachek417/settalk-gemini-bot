@@ -1,1 +1,51 @@
 
+name: settalk-gemini-bot
+
+on:
+  schedule:
+    - cron: "5,15,25,35,45,55 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: settalk-gemini-bot
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check Settok rooms and reply
+        env:
+          SETTALK_TOKEN: ${{ secrets.SETTALK_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          THINKING_LEVEL: ${{ vars.THINKING_LEVEL }}
+          SETTALK_API_BASE: ${{ vars.SETTALK_API_BASE }}
+        run: python check_settalk.py
+
+      - name: Commit state if changed
+        run: |
+          for f in state.json last_id.txt; do
+            if [ -e "$f" ]; then
+              git add -A -- "$f"
+            fi
+          done
+          if git diff --cached --quiet; then
+            echo "state unchanged"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: update bot state"
+          git pull --rebase
+          git push
