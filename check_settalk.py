@@ -46,10 +46,10 @@ GEMINI_URL = (
 USER_AGENT = "Mozilla/5.0"
 KST = timezone(timedelta(hours=9))
 
-MAX_TRANSCRIPT = 25
+MAX_TRANSCRIPT = 50
 MAX_MSG_CHARS = 1500
 MAX_REPLY_CHARS = 1600
-MAX_CONTEXT_CHARS = 12000
+MAX_CONTEXT_CHARS = 24000
 
 
 # ---------------------------------------------------------------- utilities
