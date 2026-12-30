@@ -2,8 +2,6 @@
 name: settalk-gemini-bot
 
 on:
-  schedule:
-    - cron: "5,15,25,35,45,55 * * * *"
   workflow_dispatch:
 
 permissions:
