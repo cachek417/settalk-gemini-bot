@@ -38,7 +38,7 @@ SETTALK_TOKEN = (os.environ.get("SETTALK_TOKEN") or "").strip()
 GEMINI_API_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
 BOT_NAME = "제미나이"
 MODEL = (os.environ.get("GEMINI_MODEL") or "gemini-helium").strip()
-THINKING_LEVEL = (os.environ.get("THINKING_LEVEL") or "MEDIUM").strip().upper()
+THINKING_LEVEL = (os.environ.get("THINKING_LEVEL") or "HIGH").strip().upper()
 GEMINI_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
     f"{urllib.parse.quote(MODEL, safe='')}:generateContent"
