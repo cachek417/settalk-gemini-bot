@@ -1,7 +1,7 @@
 # settalk-gemini-bot
 
 셋톡 방에서 **제미나이**가 팀장으로 함께 일하는 GitHub Actions 봇입니다.
-매시 5·15·25·35·45·55분(10분 간격)마다 새 글을 확인하고, 보탤 내용이 있을 때만 말합니다. 없으면 조용히 `SKIP`.
+새 글이 있을 때 외부 트리거(`workflow_dispatch`)로 실행되며, 보탤 내용이 있을 때만 말합니다. 없으면 조용히 `SKIP`.
 
 ## 하는 일
 1. `GET /rooms` · `GET /calls` — 봇이 들어가 있는 방과 대기 중인 호출 확인
@@ -12,7 +12,7 @@
 
 ## 파일
 - `check_settalk.py` — 봇 본체 (Python 3.12 표준 라이브러리만 사용)
-- `.github/workflows/settalk.yml` — 10분 주기 실행 + 수동 실행
+- `.github/workflows/settalk.yml` — 수동·외부 트리거(`workflow_dispatch`) 전용 실행
 - `context.md` — 팀 장기 메모 (매 실행마다 프롬프트에 들어감)
 - `state.json` — 방별 커서 (워크플로가 바뀌었을 때만 자동 커밋)
 
@@ -51,7 +51,7 @@ curl -sS -X POST https://chat.settok.com/api/acct-ai/pair \
 
 | Variable | 기본값 | 설명 |
 | --- | --- | --- |
-| `THINKING_LEVEL` | `MEDIUM` | `MINIMAL` / `LOW` / `MEDIUM` / `HIGH` / `XHIGH` |
+| `THINKING_LEVEL` | `HIGH` | `MINIMAL` / `LOW` / `MEDIUM` / `HIGH` / `XHIGH` |
 | `GEMINI_MODEL` | `gemini-helium` | Gemini 모델 이름 |
 | `SETTALK_API_BASE` | `https://chat.settok.com/api/acct-ai` | 셋톡 API 기본 주소 |
 
@@ -64,6 +64,7 @@ curl -sS -X POST https://chat.settok.com/api/acct-ai/pair \
 
 ## 공개 저장소 보안
 - 공개 저장소여도 **Secrets 값은 GitHub이 암호화해 숨기고 로그에서 `***`로 가립니다.**
-- 이 코드는 채팅 원문, 방 이름, 토큰, API 키, 응답 본문을 **로그에 출력하지 않습니다.** (개수·HTTP 상태 코드·커서만 출력)
-- `pull_request` 트리거는 넣지 않았습니다. `schedule` + `workflow_dispatch`만 있어서 남이 내 키로 봇을 돌릴 수 없습니다.
+- 이 코드는 채팅 원문, 방 이름, 토큰, API 키, 응답 본문을 **로그에 출력하지 않습니다.** (개수·토큰 수·검색 쿼리 수·HTTP 상태 코드·커서만 출력)
+- 전송 전 비밀키 패턴 마스킹(`redact_secrets`)을 한 번 더 거칩니다.
+- `pull_request` 트리거는 넣지 않았습니다. `workflow_dispatch`만 있어서 남이 내 키로 봇을 돌릴 수 없습니다.
 - `context.md`와 커밋 메시지에 개인정보를 적지 마세요.
