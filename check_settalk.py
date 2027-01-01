@@ -16,6 +16,7 @@ numeric cursors are logged.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -57,6 +58,28 @@ MIN_RECENT_MESSAGES = 3      # always kept, even if the budget is exceeded
 MAX_REPLY_CHARS = 3500
 MAX_OUTPUT_TOKENS = 16384
 MAX_CONTEXT_CHARS = 24000
+
+# Image attachments (photos in Settalk messages). Only NEW (★) messages get
+# their photos sent to Gemini, and only the newest few per call, so old photos
+# are never re-sent on every run.
+MAX_IMAGES_PER_CALL = 2
+MAX_IMAGE_BYTES = 4 * 1024 * 1024   # hard cap on bytes read for one photo
+IMAGE_TIMEOUT = 15                  # seconds per image download
+# Images may only be fetched from the Settalk chat host (or the API base host
+# the bot is configured with) over https — everything else is rejected (SSRF).
+IMAGE_ALLOWED_HOSTS = frozenset({"chat.gonipro.app"})
+IMAGE_MIME_BY_SUFFIX = {
+    ".webp": "image/webp",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+}
+# MIME types Gemini inline_data accepts (aliases normalised to the canonical one).
+IMAGE_MIME_ALIASES = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg"}
+SUPPORTED_IMAGE_MIMES = frozenset(
+    {"image/webp", "image/jpeg", "image/png", "image/gif", "image/heic", "image/heif"}
+)
 
 
 # ---------------------------------------------------------------- utilities
@@ -234,8 +257,6 @@ def normalize_message(raw) -> dict | None:
         if got:
             text = got
             break
-    if not text:
-        return None
     mid = None
     for key in ("id", "msg_id", "mid", "seq"):
         mid = _to_int(raw.get(key))
@@ -281,10 +302,18 @@ def normalize_message(raw) -> dict | None:
         role = "사람"
     else:
         role = ""
+    img = _stringify(raw.get("img"))
+    img_url = _stringify(raw.get("img_url"))
+    if not text and img_url:
+        text = "(사진)"
+    if not text:
+        return None
     return {
         "id": mid,
         "who": who,
         "text": text,
+        "img": img,
+        "img_url": img_url,
         "ts": ts,
         "self": is_self,
         "system": is_system,
@@ -414,12 +443,156 @@ def _sent_message_id(data) -> int | None:
     return None
 
 
+# ------------------------------------------------------------ image inlining
+
+
+def _allowed_image_hosts() -> set[str]:
+    """Hosts a photo may be downloaded from: the Settalk chat host + API base host."""
+    hosts = set(IMAGE_ALLOWED_HOSTS)
+    for raw in (
+        os.environ.get("SETTALK_BASE_URL") or "",
+        os.environ.get("SETTALK_API_BASE") or "",
+        API_BASE,
+    ):
+        try:
+            host = (urllib.parse.urlsplit((raw or "").strip()).hostname or "").lower()
+        except ValueError:
+            host = ""
+        if host:
+            hosts.add(host)
+    return hosts
+
+
+def _is_allowed_image_url(url: str) -> bool:
+    """Only https URLs on the allow-listed Settalk hosts, with no userinfo."""
+    if not isinstance(url, str):
+        return False
+    url = url.strip()
+    if not url or any(ch.isspace() for ch in url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").lower()
+    return bool(host) and host in _allowed_image_hosts()
+
+
+class _SafeImageRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects that leave the allow-listed https image hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_allowed_image_url(newurl):
+            raise urllib.error.HTTPError(newurl, code, "blocked_redirect", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_IMAGE_OPENER = urllib.request.build_opener(_SafeImageRedirectHandler())
+
+
+def _open_image_url(req: urllib.request.Request, timeout: int):
+    """Single seam for the image GET (tests monkeypatch this)."""
+    return _IMAGE_OPENER.open(req, timeout=timeout)
+
+
+def _detect_image_mime(content_type: str, path: str) -> str:
+    """Pick a Gemini-supported image MIME type; '' when it is not an image."""
+    ctype = (content_type or "").split(";")[0].strip().lower()
+    ctype = IMAGE_MIME_ALIASES.get(ctype, ctype)
+    if ctype.startswith("image/"):
+        return ctype if ctype in SUPPORTED_IMAGE_MIMES else ""
+    if ctype and ctype not in ("application/octet-stream", "binary/octet-stream"):
+        return ""  # server says it is not an image (text/html, json, ...)
+    suffix = Path(urllib.parse.urlsplit(path).path).suffix.lower()
+    return IMAGE_MIME_BY_SUFFIX.get(suffix, "")
+
+
+def fetch_image_inline_part(url: str) -> dict | None:
+    """Download one Settalk photo and return a Gemini inline_data part.
+
+    Fail-soft: any blocked URL, HTTP/network error, size/MIME problem logs a
+    warning (never the URL, query string or token) and returns None so the
+    text reply can still go out.
+    """
+    if not isinstance(url, str) or not url.strip():
+        return None
+    url = url.strip()
+    if not _is_allowed_image_url(url):
+        warn("사진 URL이 허용된 https 셋톡 호스트가 아니어서 건너뜁니다.")
+        return None
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, "Accept": "image/*"},
+        method="GET",
+    )
+    try:
+        with _open_image_url(req, IMAGE_TIMEOUT) as resp:
+            status = getattr(resp, "status", None) or resp.getcode()
+            if status != 200:
+                warn(f"사진 다운로드 실패 (HTTP {status}) — 건너뜁니다.")
+                return None
+            headers = resp.headers
+            declared = headers.get("Content-Length") if headers else None
+            if declared:
+                try:
+                    if int(declared) > MAX_IMAGE_BYTES:
+                        warn("사진 용량이 제한(4MB)을 넘어 건너뜁니다.")
+                        return None
+                except ValueError:
+                    pass
+            raw = resp.read(MAX_IMAGE_BYTES + 1)
+            ctype = (headers.get("Content-Type") or "") if headers else ""
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.read(1)
+        except Exception:
+            pass
+        # exc.code only: the URL may carry a query string we must not log.
+        warn(f"사진 다운로드 실패 (HTTP {exc.code}) — 건너뜁니다.")
+        return None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        warn("사진 다운로드 네트워크 오류 — 건너뜁니다.")
+        return None
+    if not raw:
+        warn("사진 응답이 비어 있어 건너뜁니다.")
+        return None
+    if len(raw) > MAX_IMAGE_BYTES:
+        warn("사진 용량이 제한(4MB)을 넘어 건너뜁니다.")
+        return None
+    mime = _detect_image_mime(ctype, url)
+    if not mime:
+        warn("사진이 아닌 응답(지원하지 않는 MIME)이어서 건너뜁니다.")
+        return None
+    return {
+        "inline_data": {
+            "mime_type": mime,
+            "data": base64.b64encode(raw).decode("ascii"),
+        }
+    }
+
+
+def select_new_image_messages(fresh: list[dict], limit: int = MAX_IMAGES_PER_CALL) -> list[dict]:
+    """NEW (★) messages that carry a photo URL: newest `limit`, oldest first."""
+    if limit <= 0:
+        return []
+    with_img = [m for m in fresh if isinstance(m.get("img_url"), str) and m["img_url"].strip()]
+    with_img.sort(key=_message_sort_key)
+    return with_img[-limit:]
+
+
 # -------------------------------------------------------------------- Gemini
 
 
-def ask_gemini(prompt: str) -> str:
+def ask_gemini(prompt: str, image_parts: list[dict] | None = None) -> str:
+    parts: list[dict] = [{"text": prompt}]
+    if image_parts:
+        parts.extend(image_parts)
     body = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "contents": [{"role": "user", "parts": parts}],
         "tools": [{"google_search": {}}],
         "generationConfig": {
             "maxOutputTokens": MAX_OUTPUT_TOKENS,
@@ -436,6 +609,7 @@ def ask_gemini(prompt: str) -> str:
     if status != 200 or not isinstance(data, dict):
         raise HttpError(status or 502, "gemini")
     reply, meta = parse_gemini_response(data)
+    meta["images"] = len(image_parts) if image_parts else 0
     print(format_gemini_meta(meta))
     return reply
 
@@ -456,6 +630,7 @@ def parse_gemini_response(data) -> tuple[str, dict]:
         "cached": 0,
         "search_queries": 0,
         "finish": "NONE",
+        "images": 0,
     }
     if not isinstance(data, dict):
         return "", meta
@@ -495,7 +670,8 @@ def format_gemini_meta(meta: dict) -> str:
         f"gemini_meta in={meta.get('in', 0)} out={meta.get('out', 0)} "
         f"thought={meta.get('thought', 0)} "
         f"search_queries={meta.get('search_queries', 0)} "
-        f"cached={meta.get('cached', 0)} finish={meta.get('finish', 'NONE')}"
+        f"cached={meta.get('cached', 0)} finish={meta.get('finish', 'NONE')} "
+        f"images={meta.get('images', 0)}"
     )
 
 
@@ -636,6 +812,7 @@ def build_prompt(
     transcript: list[dict],
     fresh_mark_ids: set[int],
     room_called: bool,
+    attached_image_ids: list[int] | None = None,
 ) -> str:
     """Prompt = stable prefix + changing suffix (for Gemini implicit caching).
 
@@ -677,6 +854,12 @@ def build_prompt(
         f"=== 최근 대화 (오래된 순 · ★ = 이번에 새로 온 글 {len(fresh_mark_ids)}개) ===",
         build_transcript_block(transcript, fresh_mark_ids),
     ]
+    if attached_image_ids:
+        ids_text = ", ".join(f"#{i}" for i in attached_image_ids)
+        dynamic_parts.append(
+            f"※ 이 요청에는 사진 {len(attached_image_ids)}장이 위 메시지 순서대로 "
+            f"첨부되어 있다 ({ids_text}). 각 사진은 해당 번호 메시지에 붙은 사진이다."
+        )
     if room_called:
         dynamic_parts += ["", "※ 이 방에 너를 부르는 호출(멘션)이 대기 중이다."]
     dynamic_parts += [
@@ -806,15 +989,41 @@ def main() -> int:
             print(f"room#{idx}: NO_NEW last_id={new_last}")
             continue
 
-        prompt = build_prompt(context_text, msgs, {id(m) for m in fresh}, room_called)
+        fresh_ids = {id(m) for m in fresh}
+        # Photos: only NEW (★) messages, newest MAX_IMAGES_PER_CALL, downloaded
+        # fail-soft. Old conversation photos are never re-sent.
+        image_parts: list[dict] = []
+        attached_ids: list[int] = []
+        for msg in select_new_image_messages(fresh):
+            part = fetch_image_inline_part(msg["img_url"])
+            if part is None:
+                continue
+            image_parts.append(part)
+            attached_ids.append(msg["id"])
+
+        prompt = build_prompt(context_text, msgs, fresh_ids, room_called, attached_ids or None)
         try:
-            reply = ask_gemini(prompt)
+            reply = ask_gemini(prompt, image_parts)
         except HttpError as exc:
-            errors += 1
-            warn(
-                f"room#{idx}: Gemini 오류 (HTTP {exc.status}) — 커서를 유지하고 다음 실행에서 다시 시도합니다."
-            )
-            continue
+            if image_parts and exc.status == 400:
+                # The photos made Gemini reject the request: retry text-only so
+                # the room never stalls on one bad image.
+                warn(f"room#{idx}: Gemini 400 (사진 첨부 거부) — 사진 없이 다시 시도합니다.")
+                prompt_plain = build_prompt(context_text, msgs, fresh_ids, room_called)
+                try:
+                    reply = ask_gemini(prompt_plain)
+                except HttpError as exc2:
+                    errors += 1
+                    warn(
+                        f"room#{idx}: Gemini 오류 (HTTP {exc2.status}) — 커서를 유지하고 다음 실행에서 다시 시도합니다."
+                    )
+                    continue
+            else:
+                errors += 1
+                warn(
+                    f"room#{idx}: Gemini 오류 (HTTP {exc.status}) — 커서를 유지하고 다음 실행에서 다시 시도합니다."
+                )
+                continue
 
         if is_skip_reply(reply):
             state[skey] = max_id
