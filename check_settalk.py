@@ -46,10 +46,16 @@ GEMINI_URL = (
 USER_AGENT = "Mozilla/5.0"
 KST = timezone(timedelta(hours=9))
 
-MAX_TRANSCRIPT = 50
-MAX_MSG_CHARS = 1500
+# Prompt budget (input token diet): keep the newest messages crisp, shorten old
+# context, and cap the whole transcript block so dozens of old long reports are
+# not re-sent verbatim on every run.
+MAX_TRANSCRIPT = 20
+MAX_MSG_CHARS = 800          # context (non-fresh) messages
+MAX_FRESH_MSG_CHARS = 1500   # new (★) messages keep a larger allowance
+MAX_TRANSCRIPT_CHARS = 10000  # total chars for the recent-conversation block
+MIN_RECENT_MESSAGES = 3      # always kept, even if the budget is exceeded
 MAX_REPLY_CHARS = 3500
-MAX_OUTPUT_TOKENS = 32768
+MAX_OUTPUT_TOKENS = 16384
 MAX_CONTEXT_CHARS = 24000
 
 
@@ -429,27 +435,68 @@ def ask_gemini(prompt: str) -> str:
     )
     if status != 200 or not isinstance(data, dict):
         raise HttpError(status or 502, "gemini")
+    reply, meta = parse_gemini_response(data)
+    print(format_gemini_meta(meta))
+    return reply
+
+
+def parse_gemini_response(data) -> tuple[str, dict]:
+    """Split a generateContent response into (reply_text, meta).
+
+    * Parts with `thought: true` are the model's internal thinking and never
+      become reply text.
+    * meta carries token counts (incl. cachedContentTokenCount), finishReason
+      and the number of Google Search queries, all defaulting to 0 / "NONE"
+      when the field is absent.
+    """
+    meta = {
+        "in": 0,
+        "out": 0,
+        "thought": 0,
+        "cached": 0,
+        "search_queries": 0,
+        "finish": "NONE",
+    }
+    if not isinstance(data, dict):
+        return "", meta
+    usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+    meta["in"] = _to_int(usage.get("promptTokenCount")) or 0
+    meta["out"] = _to_int(usage.get("candidatesTokenCount")) or 0
+    meta["thought"] = _to_int(usage.get("thoughtsTokenCount")) or 0
+    meta["cached"] = _to_int(usage.get("cachedContentTokenCount")) or 0
     candidates = data.get("candidates") or []
     if not isinstance(candidates, list) or not candidates:
-        return ""
+        return "", meta
     first = candidates[0] if isinstance(candidates[0], dict) else {}
-    content = first.get("content") or {}
-    parts = content.get("parts") or []
-    usage = data.get('usageMetadata') if isinstance(data.get('usageMetadata'), dict) else {}
-    in_tok = _to_int(usage.get('promptTokenCount')) or 0
-    out_tok = _to_int(usage.get('candidatesTokenCount')) or 0
-    th_tok = _to_int(usage.get('thoughtsTokenCount')) or 0
-    grounding = first.get('groundingMetadata') if isinstance(first.get('groundingMetadata'), dict) else {}
-    queries = grounding.get('webSearchQueries') if isinstance(grounding.get('webSearchQueries'), list) else []
-    print(f'gemini_meta in={in_tok} out={out_tok} thought={th_tok} search_queries={len(queries)}')
+    finish = _stringify(first.get("finishReason"))
+    if finish:
+        meta["finish"] = finish
+    content = first.get("content") if isinstance(first.get("content"), dict) else {}
+    parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+    grounding = first.get("groundingMetadata") if isinstance(first.get("groundingMetadata"), dict) else {}
+    queries = grounding.get("webSearchQueries") if isinstance(grounding.get("webSearchQueries"), list) else []
+    meta["search_queries"] = len(queries)
     chunks = []
     for part in parts:
-        if not isinstance(part, dict) or part.get("thought"):
+        if not isinstance(part, dict):
+            continue
+        # Explicit: a thought part (thought: true) is never part of the reply.
+        if part.get("thought") is True:
             continue
         text = part.get("text")
         if isinstance(text, str):
             chunks.append(text)
-    return "".join(chunks).strip()
+    return "".join(chunks).strip(), meta
+
+
+def format_gemini_meta(meta: dict) -> str:
+    """Single log line with counts only (no chat text, no response body)."""
+    return (
+        f"gemini_meta in={meta.get('in', 0)} out={meta.get('out', 0)} "
+        f"thought={meta.get('thought', 0)} "
+        f"search_queries={meta.get('search_queries', 0)} "
+        f"cached={meta.get('cached', 0)} finish={meta.get('finish', 'NONE')}"
+    )
 
 
 def is_skip_reply(text: str) -> bool:
@@ -469,11 +516,62 @@ SECRET_PATTERNS = (
     re.compile(r"(?i)bearer\s+[0-9A-Za-z._\-]{20,}"),
 )
 
+# Personal / booking patterns that must not leak into a group chat reply.
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
+
+PHONE_PATTERNS = (
+    # Mobile: 010-1234-5678, 01012345678, +82 10-9279-0281, +82-010-1234-5678
+    re.compile(r"(?<![\d+])(?:\+82[-.\s]?0?|0)1[016789][-.\s]?\d{3,4}[-.\s]?\d{4}(?!\d)"),
+    # Landline / VoIP: 041-932-3668, 02-123-4567, (041) 932-3668, 070-1234-5678, +82 41-932-3668
+    re.compile(r"(?<![\d+])(?P<lp>\()?(?:\+82[-.\s]?0?|0)(?:[2-6]\d?|70)(?(lp)\))[-.\s]?\d{3,4}[-.\s]?\d{4}(?!\d)"),
+)
+
+# UPS tracking number: 1Z + 16 alphanumeric characters.
+UPS_PATTERN = re.compile(r"(?<![0-9A-Za-z])1Z[0-9A-Za-z]{16}(?![0-9A-Za-z])")
+
+# Codes explicitly introduced by a label (예약번호, 주문번호, PNR, Confirmation ...).
+# Only the code itself is masked, the label stays readable.
+LABELED_CODE_PATTERN = re.compile(
+    r"(?i)(?P<label>"
+    r"예약\s*번호|예매\s*번호|주문\s*번호|운송장\s*번호|운송장|트래킹\s*번호|트래킹|배송\s*번호|"
+    r"배송\s*조회\s*번호|접수\s*번호|신청\s*번호|신청서\s*번호|신청서|확인\s*번호|"
+    r"booking\s*(?:number|no\.?|code|ref(?:erence)?|id)|"
+    r"reservation\s*(?:number|no\.?|code|id)|"
+    r"order\s*(?:number|no\.?|code|id)|"
+    r"tracking\s*(?:number|no\.?|id)|"
+    r"confirmation\s*(?:number|no\.?|code)?|"
+    r"confirmation|"
+    r"PNR|"
+    r"reference\s*(?:number|no\.?|code)"
+    r")"
+    r"\s*(?:번호|No\.?|Number|Code|ID)?\s*[:：#\-]?\s*"
+    r"(?P<code>[A-Za-z0-9][A-Za-z0-9\-]{4,29})(?![A-Za-z0-9\-])"
+)
+
+# Codes that are really dates (2027-01-01, 1-3, 12/25) are never treated as booking codes.
+_DATE_LIKE_CODE = re.compile(r"^\d{4}[-./]\d{1,2}[-./]\d{1,2}$|^\d{1,2}[-/]\d{1,2}$")
+
+
+def _mask_labeled_code(match: re.Match) -> str:
+    code = match.group("code")
+    # Require a digit and reject date-like tokens so ordinary prose/dates stay intact.
+    if not any(ch.isdigit() for ch in code) or _DATE_LIKE_CODE.match(code):
+        return match.group(0)
+    start = match.start("code") - match.start()
+    return match.group(0)[:start] + "[REDACTED]"
+
 
 def redact_secrets(text: str) -> str:
+    if not text:
+        return text
     out = text
     for pat in SECRET_PATTERNS:
         out = pat.sub("[REDACTED]", out)
+    out = EMAIL_PATTERN.sub("[REDACTED]", out)
+    for pat in PHONE_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    out = UPS_PATTERN.sub("[REDACTED]", out)
+    out = LABELED_CODE_PATTERN.sub(_mask_labeled_code, out)
     return out
 
 
@@ -488,39 +586,75 @@ def trim_reply(text: str) -> str:
     return cut.rstrip() + " …"
 
 
+def _format_message(msg: dict, fresh: bool) -> str:
+    mid = msg["id"]
+    text = re.sub(r"\s+", " ", msg["text"]).strip()
+    # New (★) messages keep a larger allowance; older context is shortened more.
+    limit = MAX_FRESH_MSG_CHARS if fresh else MAX_MSG_CHARS
+    if len(text) > limit:
+        text = text[:limit] + " …"
+    who = msg["who"] or "이름없음"
+    label = f"{who}({msg['role']})" if msg["role"] else who
+    id_text = f"#{mid} " if mid is not None else ""
+    mark = "★ " if fresh else ""
+    return f"{mark}{id_text}{label}: {text}"
+
+
+def build_transcript_block(transcript: list[dict], fresh_mark_ids: set[int]) -> str:
+    """Newest-first selection with a message-count and char budget.
+
+    Always keeps all fresh (★) messages and the newest MIN_RECENT_MESSAGES
+    messages; older messages are dropped once the budget is reached and one
+    omission line counts what was left out.
+    """
+    selected: list[str] = []
+    used = 0
+    omitted = 0
+    for pos, msg in enumerate(reversed(transcript)):
+        fresh = id(msg) in fresh_mark_ids
+        line = _format_message(msg, fresh)
+        if fresh or pos < MIN_RECENT_MESSAGES:
+            selected.append(line)
+            used += len(line)
+            continue
+        if len(selected) >= MAX_TRANSCRIPT or used + len(line) > MAX_TRANSCRIPT_CHARS:
+            omitted += 1
+            continue
+        selected.append(line)
+        used += len(line)
+    if not selected:
+        return "(대화 없음)"
+    selected.reverse()
+    block = "\n".join(selected)
+    if omitted:
+        block = f"… (이전 메시지 {omitted}개 생략)\n" + block
+    return block
+
+
 def build_prompt(
     context_text: str,
     transcript: list[dict],
     fresh_mark_ids: set[int],
     room_called: bool,
 ) -> str:
-    now = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
-    lines = []
-    for msg in transcript[-MAX_TRANSCRIPT:]:
-        mid = msg["id"]
-        text = re.sub(r"\s+", " ", msg["text"]).strip()
-        if len(text) > MAX_MSG_CHARS:
-            text = text[:MAX_MSG_CHARS] + " …"
-        who = msg["who"] or "이름없음"
-        label = f"{who}({msg['role']})" if msg["role"] else who
-        id_text = f"#{mid} " if mid is not None else ""
-        mark = "★ " if id(msg) in fresh_mark_ids else ""
-        lines.append(f"{mark}{id_text}{label}: {text}")
+    """Prompt = stable prefix + changing suffix (for Gemini implicit caching).
 
-    prompt_parts = [
+    Prefix: role line, context.md, reply rules (identical on every run).
+    Suffix: current time, recent conversation, call flag, final instruction.
+    """
+    static_parts = [
         f"너는 셋톡 단톡방의 AI 멤버 '{BOT_NAME}'다. 팀장 역할을 맡는다.",
         "방에는 사람(방 주인 포함)과 동료 AI(피클, 뮤즈 등)가 함께 있다.",
-        f"지금 시각(KST): {now}",
         "",
     ]
     if context_text:
-        prompt_parts += [
+        static_parts += [
             "=== 팀 장기 메모 (context.md) ===",
             context_text,
             "=== 장기 메모 끝 ===",
             "",
         ]
-    prompt_parts += [
+    static_parts += [
         "=== 답장 규칙 ===",
         "1. '@제미나이' 호출과 사람(방 주인 포함)의 직접 질문·요청에는 반드시 답한다.",
         "2. 동료 AI(피클·뮤즈 등)가 올린 글이나 확정 보고라도 도움이 되면 적극적으로 검증·참여한다: "
@@ -533,16 +667,21 @@ def build_prompt(
         "7. 이미 보낸 답을 반복하지 않는다. 모르는 건 모른다고 말한다.",
         "8. 답을 보낼 때 '@제미나이' 호출 문구나 메타 설명을 붙이지 않는다. 긴 검증 내용도 자르지 않고 정리해 올린다.",
         "",
+    ]
+
+    now = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
+    dynamic_parts = [
+        f"지금 시각(KST): {now}",
         f"=== 최근 대화 (오래된 순 · ★ = 이번에 새로 온 글 {len(fresh_mark_ids)}개) ===",
-        "\n".join(lines) if lines else "(대화 없음)",
+        build_transcript_block(transcript, fresh_mark_ids),
     ]
     if room_called:
-        prompt_parts += ["", "※ 이 방에 너를 부르는 호출(멘션)이 대기 중이다."]
-    prompt_parts += [
+        dynamic_parts += ["", "※ 이 방에 너를 부르는 호출(멘션)이 대기 중이다."]
+    dynamic_parts += [
         "",
         "위 최근 대화를 보고 지금 보낼 답장만 출력해라. 답할 필요가 없으면 정확히 SKIP 만 출력해라.",
     ]
-    return "\n".join(prompt_parts)
+    return "\n".join(static_parts + dynamic_parts)
 
 
 # ---------------------------------------------------------------------- main
